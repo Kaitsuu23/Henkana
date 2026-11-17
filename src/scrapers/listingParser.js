@@ -14,12 +14,10 @@ function toAbsoluteURL(url) {
 }
 
 /**
- * Generic scraper untuk halaman listing hentaicop.com yang strukturnya sama:
- * satu .bixbox, article.bs, pagination /{slug}/page/N/
+ * Generic scraper untuk halaman listing hentaicop.com:
+ * /hentai/, /2d/, /jav/, /uncensored/, /series/
  *
- * Dipakai oleh: /hentai/, /2d/, /jav/, /uncensored/
- *
- * @param {string} slug  - path segment, contoh: 'hentai', '2d', 'jav', 'uncensored'
+ * @param {string} slug  - path segment, contoh: 'hentai', '2d', 'jav', 'uncensored', 'series'
  * @param {number} page  - nomor halaman (default: 1)
  */
 async function scrapeListing(slug, page = 1) {
@@ -33,24 +31,19 @@ async function scrapeListing(slug, page = 1) {
 
   const items = [];
 
-  $('article.bs').each((_, card) => {
+  $('article.ht-card').each((_, card) => {
     const $c = $(card);
 
-    const cardUrl     = toAbsoluteURL($c.find('a.tip').attr('href') || $c.find('a').first().attr('href') || null);
-    const postId      = $c.find('a.tip').attr('rel') || null;
-    const title       = cleanText($c.find('.tt').clone().children().remove().end().text()) ||
-                        cleanText($c.find('h2').text()) || null;
-    const lastEpisode = cleanText($c.find('.epx').text()) || null;
-    const thumbnail   = $c.find('img').first().attr('src') || $c.find('img').first().attr('data-src') || null;
-
-    const typeEl  = $c.find('[class*="typez"]');
-    const typeCls = typeEl.attr('class') || '';
-    const type    = cleanText(typeEl.text()) || typeCls.match(/typez\s+(\S+)/)?.[1] || null;
-
-    const status = cleanText($c.find('.sb').text()) || null;
+    const $titleLink  = $c.find('h2.ht-card__title a, h3.ht-card__title a').first();
+    const cardUrl     = toAbsoluteURL($titleLink.attr('href') || null);
+    const title       = cleanText($titleLink.text()) || null;
+    const lastEpisode = cleanText($c.find('.ht-card__ep').text()) || null;
+    const thumbnail   = $c.find('.ht-card__media img').first().attr('src') || null;
+    const type        = cleanText($c.find('.ht-card__badges .ht-badge').first().text()) || null;
+    const status      = cleanText($c.find('.ht-badge.ht-badge--new').text()) || null;
 
     if (title && cardUrl) {
-      items.push({ title, thumbnail, url: cardUrl, postId, lastEpisode, type, status });
+      items.push({ title, thumbnail, url: cardUrl, lastEpisode, type, status });
     }
   });
 
@@ -63,7 +56,7 @@ async function scrapeListing(slug, page = 1) {
 
   // ── Pagination ─────────────────────────────────────────────
   let totalPages = pageNum;
-  $('.pagination a.page-numbers').each((_, a) => {
+  $('nav.ht-pager a.page-numbers').each((_, a) => {
     const m = $(a).attr('href')?.match(/\/page\/(\d+)\//);
     if (m) {
       const n = parseInt(m[1]);

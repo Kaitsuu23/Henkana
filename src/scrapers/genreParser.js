@@ -117,39 +117,19 @@ async function scrapeGenreAnime(slug, page = 1) {
 
   const items = [];
 
-  $('article.bs').each((_, card) => {
-    const $c   = $(card);
-    const cls  = $c.attr('class') || '';
-    const isEgg = cls.includes('styleegg');
+  $('article.ht-card').each((_, card) => {
+    const $c = $(card);
 
-    const cardUrl = toAbsoluteURL(
-      $c.find('a.tip').attr('href') || $c.find('a').first().attr('href') || null
-    );
-    const postId = $c.find('a.tip').attr('rel') || null;
-
-    const title = isEgg
-      ? cleanText($c.find('.eggtitle').text())
-      : cleanText($c.find('.tt').clone().children().remove().end().text()) ||
-        cleanText($c.find('h2').text());
-
-    // .epx bisa berisi status ("Completed"/"Ongoing") atau nomor episode
-    const episode =
-      cleanText($c.find('.epx').text()) ||
-      cleanText($c.find('.eggepisode').text()) ||
-      null;
-
-    const typeEl  = isEgg ? $c.find('[class*="eggtype"]') : $c.find('[class*="typez"]');
-    const typeCls = typeEl.attr('class') || '';
-    const type    =
-      cleanText(typeEl.text()) ||
-      (typeCls.match(/(?:eggtype|typez)\s+(\S+)/)?.[1] ?? null);
-
-    const status    = cleanText($c.find('.sb').text()) || null;
-    const thumbnail =
-      $c.find('img').attr('src') || $c.find('img').attr('data-src') || null;
+    const $titleLink  = $c.find('h2.ht-card__title a, h3.ht-card__title a').first();
+    const cardUrl     = toAbsoluteURL($titleLink.attr('href') || null);
+    const title       = cleanText($titleLink.text()) || null;
+    const thumbnail   = $c.find('.ht-card__media img').first().attr('src') || null;
+    const type        = cleanText($c.find('.ht-card__badges .ht-badge').first().text()) || null;
+    const status      = cleanText($c.find('.ht-badge.ht-badge--new').text()) || null;
+    const lastEpisode = cleanText($c.find('.ht-card__ep').text()) || null;
 
     if (title && cardUrl) {
-      items.push({ title, thumbnail, url: cardUrl, postId, type, lastEpisode: episode, status });
+      items.push({ title, thumbnail, url: cardUrl, type, lastEpisode, status });
     }
   });
 
@@ -162,7 +142,7 @@ async function scrapeGenreAnime(slug, page = 1) {
 
   // ── Pagination ─────────────────────────────────────────────
   let totalPages = pageNum;
-  $('.pagination a').each((_, a) => {
+  $('nav.ht-pager a.page-numbers').each((_, a) => {
     const m = $(a).attr('href')?.match(/\/page\/(\d+)\//);
     if (m) {
       const n = parseInt(m[1]);

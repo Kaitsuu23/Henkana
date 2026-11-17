@@ -162,50 +162,67 @@ async function scrapeDetail(url) {
   });
 
   // ── Related Anime ──────────────────────────────────────────
-  // Cari section .bixbox yang heading-nya mengandung "rekomendasi"
+  // Try new ht-section cards first; fallback to old .bixbox if present
   const related = [];
-  $('.bixbox').each((_, section) => {
-    const $sec = $(section);
-    const heading = cleanText($sec.find('h2, h3').first().text()) || '';
+
+  // New design: section.ht-section containing article.ht-card
+  $('section.ht-section').each((_, section) => {
+    const $sec    = $(section);
+    const heading = cleanText($sec.find('.ht-section__title').text()) || '';
     if (!heading.toLowerCase().includes('rekomendasi')) return;
 
-    $sec.find('article.bs').each((_, el) => {
-      const $el  = $(el);
-      const cls  = $el.attr('class') || '';
-      const isEgg = cls.includes('styleegg');
-
-      const relTitle = isEgg
-        ? cleanText($el.find('.eggtitle').text())
-        : cleanText($el.find('.tt').clone().children().remove().end().text()) ||
-          cleanText($el.find('h2').text());
-
-      const relUrl   = toAbsoluteURL($el.find('a.tip, a').first().attr('href') || null);
-      const postId   = $el.find('a.tip').first().attr('rel') || null;
-      const relThumb =
-        $el.find('img').attr('src') || $el.find('img').attr('data-src') || null;
-
-      const typeEl  = isEgg
-        ? $el.find('[class*="eggtype"]')
-        : $el.find('[class*="typez"]');
-      const typeCls = typeEl.attr('class') || '';
-      const relType =
-        cleanText(typeEl.text()) ||
-        (typeCls.match(/(?:eggtype|typez)\s+(\S+)/)?.[1] ?? null);
-
-      const relStatus = cleanText($el.find('.epx').text()) || null;
+    $sec.find('article.ht-card').each((_, el) => {
+      const $el      = $(el);
+      const $link    = $el.find('h2.ht-card__title a, h3.ht-card__title a').first();
+      const relUrl   = toAbsoluteURL($link.attr('href') || null);
+      const relTitle = cleanText($link.text()) || null;
+      const relThumb = $el.find('.ht-card__media img').first().attr('src') || null;
+      const relType  = cleanText($el.find('.ht-card__badges .ht-badge').first().text()) || null;
+      const relStatus = cleanText($el.find('.ht-badge.ht-badge--new').text()) || null;
 
       if (relTitle && relUrl) {
-        related.push({
-          title    : relTitle,
-          thumbnail: relThumb,
-          url      : relUrl,
-          postId,
-          type     : relType,
-          status   : relStatus,
-        });
+        related.push({ title: relTitle, thumbnail: relThumb, url: relUrl, type: relType, status: relStatus });
       }
     });
   });
+
+  // Legacy fallback: .bixbox with article.bs (old design)
+  if (related.length === 0) {
+    $('.bixbox').each((_, section) => {
+      const $sec = $(section);
+      const heading = cleanText($sec.find('h2, h3').first().text()) || '';
+      if (!heading.toLowerCase().includes('rekomendasi')) return;
+
+      $sec.find('article.bs').each((_, el) => {
+        const $el  = $(el);
+        const cls  = $el.attr('class') || '';
+        const isEgg = cls.includes('styleegg');
+
+        const relTitle = isEgg
+          ? cleanText($el.find('.eggtitle').text())
+          : cleanText($el.find('.tt').clone().children().remove().end().text()) ||
+            cleanText($el.find('h2').text());
+
+        const relUrl   = toAbsoluteURL($el.find('a.tip, a').first().attr('href') || null);
+        const relThumb =
+          $el.find('img').attr('src') || $el.find('img').attr('data-src') || null;
+
+        const typeEl  = isEgg
+          ? $el.find('[class*="eggtype"]')
+          : $el.find('[class*="typez"]');
+        const typeCls = typeEl.attr('class') || '';
+        const relType =
+          cleanText(typeEl.text()) ||
+          (typeCls.match(/(?:eggtype|typez)\s+(\S+)/)?.[1] ?? null);
+
+        const relStatus = cleanText($el.find('.epx').text()) || null;
+
+        if (relTitle && relUrl) {
+          related.push({ title: relTitle, thumbnail: relThumb, url: relUrl, type: relType, status: relStatus });
+        }
+      });
+    });
+  }
 
   if (!title) {
     const err = new Error('Data detail anime tidak ditemukan');
