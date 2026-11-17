@@ -14,14 +14,14 @@ function toAbsoluteURL(url) {
 }
 
 /**
- * Decode base64 value dari .mirror <option> lalu ekstrak iframe src
- * Format decoded: "ServerName <iframe ... src="URL" ...></iframe>"
+ * Decode base64 value dari a.ht-server[data-src] lalu ekstrak iframe src
+ * Format decoded: "<iframe ... src="URL" ...></iframe>"
  *
- * Di hentaicop.com embed URL bisa berupa path relatif (/play.php?id=...)
+ * Di hentaicop.com embed URL bisa berupa path relatif (/play/v/...)
  * sehingga perlu di-convert ke absolute.
  *
- * @param {string} label - nama server dari teks option
- * @param {string} b64   - base64 string dari attribute value
+ * @param {string} label - nama server dari data-ht-name atau teks elemen
+ * @param {string} b64   - base64 string dari attribute data-src
  * @returns {{ name: string, embedUrl: string } | null}
  */
 function decodeServerOption(label, b64) {
@@ -44,14 +44,14 @@ function decodeServerOption(label, b64) {
  * Scrape halaman watch/episode hentaicop.com
  *
  * Selector yang digunakan:
- *   title         : .entry-title
- *   series title  : .single-info.bixbox .infox h2
- *   series url    : .naveps a[aria-label="Semua Episode"][href]
- *   series thumb  : .single-info.bixbox .thumb img[src]
- *   servers       : .mirror option[value!=""] → base64 decode → iframe src
- *   active embed  : .player-embed iframe[src]  (absolute dari BASE_URL)
- *   prev episode  : .naveps .nvs:first-child a[href]  (null jika .nolink)
- *   next episode  : .naveps a[aria-label="next"][href]
+ *   title         : h1.ht-watch__title
+ *   series title  : .ht-seriesbox__body .ht-box__title a
+ *   series url    : a.ht-epnav__btn--all[href]
+ *   series thumb  : .ht-seriesbox__poster img[src|data-src]
+ *   servers       : a.ht-server[data-src] → base64 decode → iframe src
+ *   active embed  : #pembed iframe[src] | .ht-player__frame iframe[src]
+ *   prev episode  : a.ht-epnav__btn--prev[href]  (absent when no prev)
+ *   next episode  : a.ht-epnav__btn--next[href]  (absent when no next)
  *
  * @param {string} url - URL halaman episode
  */
@@ -60,74 +60,51 @@ async function scrapeWatch(url) {
   const $    = cheerio.load(html);
 
   // ── Episode title ──────────────────────────────────────────
-  const title = cleanText($('.entry-title').text()) || null;
+  const title = cleanText($('h1.ht-watch__title').text()) || null;
 
-  // ── Series info (.single-info.bixbox) ─────────────────────
-  const $info       = $('.single-info.bixbox');
-  const seriesTitle = cleanText($info.find('.infox h2').text()) || null;
+  // ── Series info ────────────────────────────────────────────
+  const seriesTitle = cleanText($('.ht-seriesbox__body .ht-box__title a').text()) || null;
   const seriesUrl   = toAbsoluteURL(
-    $('.naveps a[aria-label="Semua Episode"]').attr('href') || null
+    $('a.ht-epnav__btn--all').attr('href') || null
   );
   const seriesThumb =
-    $info.find('.thumb img').attr('src') ||
-    $info.find('.thumb img').attr('data-src') ||
+    $('.ht-seriesbox__poster img').attr('src') ||
+    $('.ht-seriesbox__poster img').attr('data-src') ||
     null;
 
-  // ── Server list dari .mirror select ───────────────────────
+  // ── Server list dari a.ht-server ──────────────────────────
   const servers = [];
-  $('.mirror option').each((_, opt) => {
-    const val   = ($(opt).attr('value') || '').trim();
-    const label = cleanText($(opt).text()) || '';
-
-    // Skip placeholder kosong
-    if (!val || val === '') return;
-
-    const server = decodeServerOption(label, val);
+  $('a.ht-server[data-src]').each((_, el) => {
+    const b64   = $(el).attr('data-src');
+    const label = $(el).attr('data-ht-name') || cleanText($(el).text());
+    const server = decodeServerOption(label, b64);
     if (server) servers.push(server);
   });
 
   // ── Active/default embed ───────────────────────────────────
-  // iframe yang sudah di-render di .player-embed — URL bisa relatif
   const rawEmbed =
-    $('.player-embed iframe').attr('src') ||
+    $('#pembed iframe, .ht-player__frame iframe').first().attr('src') ||
     servers[0]?.embedUrl ||
     null;
   const activeEmbed = toAbsoluteURL(rawEmbed);
 
   // ── Navigasi prev / next ───────────────────────────────────
-  const $nav = $('.naveps');
-
-  // prev: .nvs:first-child — jika ada span.nolink berarti tidak ada prev
-  const $prevNvs = $nav.find('.nvs').first();
-  const prevUrl  = $prevNvs.find('span.nolink').length === 0
-    ? toAbsoluteURL($prevNvs.find('a').attr('href') || null)
-    : null;
-
-  const nextUrl = toAbsoluteURL(
-    $nav.find('a[aria-label="next"]').attr('href') || null
-  );
+  // Ketika tidak ada episode, site merender <span> bukan <a>,
+  // sehingga selector a. akan mengembalikan undefined secara otomatis.
+  const prevUrl = toAbsoluteURL($('a.ht-epnav__btn--prev').attr('href') || null);
+  const nextUrl = toAbsoluteURL($('a.ht-epnav__btn--next').attr('href') || null);
 
   // ── Download table ─────────────────────────────────────────
-  // Struktur: table > tbody > tr (skip header) > td[0]=server td[1]=quality td[2]=size td[3]=link
-  // Quality cell menyisipkan span invisible "-Hentaicop-" di tengah teks (720 + span + p = "720p")
   const downloads = [];
-  $('table tr').each((i, row) => {
-    if (i === 0) return; // skip header
+  $('.ht-dl__table tbody tr').each((_, row) => {
+    // Skip baris VIP-locked
+    if ($(row).hasClass('is-locked')) return;
 
-    const tds  = $(row).find('td');
-    if (tds.length < 4) return;
-
-    // Server: teks td[0] tanpa badge
-    const serverName  = cleanText($(tds[0]).clone().find('span').remove().end().text()) || null;
-    const serverBadge = cleanText($(tds[0]).find('span').text()) || null;
-
-    // Quality: strip invisible span lalu gabungkan teks yang tersisa
-    const $qualTd = $(tds[1]).clone();
-    $qualTd.find('span[style*="display:inline-block"]').remove();
-    const quality = cleanText($qualTd.text()) || null;
-
-    const size    = cleanText($(tds[2]).text()) || null;
-    const dlUrl   = $(tds[3]).find('a').attr('href') || null;
+    const serverName  = cleanText($(row).find('td.ht-dl__host span').first().text()) || null;
+    const serverBadge = cleanText($(row).find('td.ht-dl__host .ht-badge').text()) || null;
+    const quality     = cleanText($(row).find('td.ht-dl__q').text()) || null;
+    const size        = cleanText($(row).find('td.ht-dl__size').text()) || null;
+    const dlUrl       = toAbsoluteURL($(row).find('td.ht-dl__act a').attr('href') || null);
 
     if (serverName && dlUrl) {
       downloads.push({

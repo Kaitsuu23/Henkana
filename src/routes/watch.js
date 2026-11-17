@@ -30,26 +30,27 @@ router.get('/', async (req, res, next) => {
     // Step 1: Scrape halaman episode
     const watchData = await scrapeWatch(url);
 
-    // Step 2: Extract HLS dari semua server paralel
-    const streamResults = await Promise.allSettled(
-      watchData.servers.map(async (server) => {
-        const result = await extractStreamFromEmbed(server.embedUrl);
-        // Parse quality dari nama server: "LocalStream_720p" → "720p"
-        const qualityMatch = server.name.match(/(\d+p)/i);
-        const quality = qualityMatch ? qualityMatch[1] : server.name;
-        return {
-          quality,
-          serverName: server.name,
-          hlsUrl    : result.hlsUrl,
-          sources   : result.sources,
-        };
-      })
-    );
-
-    // Filter yang berhasil dan punya HLS URL
-    const streams = streamResults
-      .filter(r => r.status === 'fulfilled' && r.value?.hlsUrl)
-      .map(r => r.value);
+    // Step 2: Extract all quality streams from the active embed (one call returns all qualities)
+    let streams = [];
+    if (watchData.activeEmbed) {
+      try {
+        const result = await extractStreamFromEmbed(watchData.activeEmbed);
+        streams = (result.sources || [])
+          .filter(s => !s.locked)
+          .map(s => ({
+            quality   : s.quality,
+            serverName: 'HC',
+            hlsUrl    : s.file,
+            sources   : [
+              { type: 'hls', file: s.file },
+              ...(s.mp4 ? [{ type: 'mp4', file: s.mp4 }] : []),
+            ],
+          }));
+      } catch (streamErr) {
+        // Non-fatal: return watch data without streams rather than failing the whole request
+        console.warn('[watch] Stream extraction failed:', streamErr.message);
+      }
+    }
 
     return res.status(200).json({
       success: true,
