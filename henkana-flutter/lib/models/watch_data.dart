@@ -16,13 +16,14 @@ class StreamQuality {
 
   factory StreamQuality.fromJson(Map<String, dynamic> json) {
     final raw = json['hlsUrl']?.toString() ?? json['url']?.toString() ?? '';
+    final type = json['type']?.toString() ?? 'hls';
     return StreamQuality(
       quality: json['quality']?.toString() ??
           json['label']?.toString() ??
           'Auto',
       serverName: json['serverName']?.toString() ?? '',
-      // Proxy every HLS URL — CDN requires Referer: hentaicop.com
-      hlsUrl: AppConstants.proxyHls(raw),
+      // Route to correct proxy: HLS → /proxy/hls, MP4 → /proxy/mp4
+      hlsUrl: AppConstants.proxyStream(raw, type: type),
     );
   }
 }

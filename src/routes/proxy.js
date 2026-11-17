@@ -31,8 +31,8 @@ router.get('/hls', async (req, res, next) => {
       responseType: 'arraybuffer',
       headers    : {
         'User-Agent'  : UA,
-        'Referer'     : BASE_URL,
-        'Origin'      : BASE_URL,
+        'Referer'     : BASE_URL + '/',
+        // No Origin — CDN rejects cross-origin requests
       },
       maxRedirects: 5,
     });
@@ -186,6 +186,69 @@ router.get('/image', async (req, res, next) => {
   } catch (err) {
     if (err.response?.status === 404) {
       return res.status(404).end();
+    }
+    next(err);
+  }
+});
+
+/**
+ * GET /api/proxy/mp4?url=https://cdn.../video.mp4
+ *
+ * Proxy MP4 video dengan Referer header untuk bypass CDN protection.
+ * Support Range requests agar seeking bisa berjalan di video player.
+ */
+router.get('/mp4', async (req, res, next) => {
+  try {
+    const { url } = req.query;
+
+    if (!url || typeof url !== 'string') {
+      return res.status(400).json({ success: false, error: { code: 'BAD_REQUEST', message: 'Parameter url wajib diisi' } });
+    }
+
+    let targetUrl;
+    try {
+      targetUrl = new URL(url);
+    } catch {
+      return res.status(400).json({ success: false, error: { code: 'BAD_REQUEST', message: 'URL tidak valid' } });
+    }
+
+    // Forward Range header dari client untuk support seeking
+    const rangeHeader = req.headers['range'];
+    const reqHeaders = {
+      'User-Agent': UA,
+      'Referer'   : BASE_URL + '/',
+      // No Origin header — CDN rejects cross-origin requests with Origin set
+    };
+    if (rangeHeader) reqHeaders['Range'] = rangeHeader;
+
+    const r = await axios.get(url, {
+      timeout     : 30000,
+      responseType: 'stream',
+      headers     : reqHeaders,
+      maxRedirects: 5,
+    });
+
+    // Forward status (200 or 206 Partial Content)
+    res.status(r.status);
+    res.set('Access-Control-Allow-Origin', '*');
+    res.set('Access-Control-Allow-Headers', 'Range');
+    res.set('Accept-Ranges', 'bytes');
+
+    // Forward relevant headers from upstream
+    const forward = ['content-type', 'content-length', 'content-range', 'cache-control'];
+    for (const h of forward) {
+      if (r.headers[h]) res.set(h, r.headers[h]);
+    }
+    if (!r.headers['content-type']) res.set('Content-Type', 'video/mp4');
+
+    r.data.pipe(res);
+
+  } catch (err) {
+    if (err.response?.status === 403) {
+      return res.status(403).json({ success: false, error: { code: 'FORBIDDEN', message: 'CDN menolak request' } });
+    }
+    if (err.response?.status === 404) {
+      return res.status(404).json({ success: false, error: { code: 'NOT_FOUND', message: 'Video tidak ditemukan' } });
     }
     next(err);
   }

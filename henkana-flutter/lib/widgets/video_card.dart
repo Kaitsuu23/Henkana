@@ -1,5 +1,4 @@
 import 'dart:async';
-import 'dart:ui' as ui;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:video_player/video_player.dart';
@@ -8,7 +7,7 @@ import 'package:screen_brightness/screen_brightness.dart';
 import 'package:volume_controller/volume_controller.dart';
 import '../utils/constants.dart';
 
-// ─── Main VideoCard (LiquidPlayer-style) ─────────────────────────────────────
+// ─── Main VideoCard (LiquidPlayer-style, ported from EcchiZone) ───────────────
 
 class VideoCard extends StatefulWidget {
   final String? videoUrl;
@@ -55,15 +54,19 @@ class VideoCardState extends State<VideoCard>
   late Animation<double> _fadeAnim;
   Timer? _hideTimer;
 
-  // Seek ripples
+  // Seek ripples + accumulation (YouTube-style "+10s" / "-10s")
   bool _showLeftRipple = false;
   bool _showRightRipple = false;
+  int _leftSeekCount = 0;
+  int _rightSeekCount = 0;
+  Timer? _leftSeekResetTimer;
+  Timer? _rightSeekResetTimer;
 
-  // Gestures (brightness/volume)
+  // Gestures (brightness left / volume right) — horizontal drag
   double _brightness = 0.5;
   double _volume = 0.5;
   bool _showGestureUI = false;
-  String _gestureType = '';
+  String _gestureType = ''; // 'brightness' or 'volume'
   double _gestureValue = 0.0;
   Timer? _gestureHideTimer;
   double _gestureAccumDelta = 0.0;
@@ -73,14 +76,18 @@ class VideoCardState extends State<VideoCard>
   bool _locked = false;
   bool _showUnlockBtn = false;
   Timer? _unlockBtnTimer;
+
+  // Quality panel (fullscreen sidebar)
   bool _showQualityPanel = false;
+
+  bool get _isFullscreen => widget.isFullscreen;
 
   @override
   void initState() {
     super.initState();
     _fadeCtrl = AnimationController(
       vsync: this,
-      duration: const Duration(milliseconds: 50),
+      duration: const Duration(milliseconds: 250),
       value: 1.0,
     );
     _fadeAnim = CurvedAnimation(parent: _fadeCtrl, curve: Curves.easeInOut);
@@ -131,11 +138,15 @@ class VideoCardState extends State<VideoCard>
   }
 
   void _onCtrlUpdate() {
-    if (!mounted) return;
+    if (!mounted || _ctrl == null) return;
     if (_ctrl!.value.isPlaying) {
       WakelockPlus.enable();
     } else {
       WakelockPlus.disable();
+    }
+    // Kalau sedang buffering, paksa controls tetap tampil.
+    if (_ctrl!.value.isBuffering && _fadeCtrl.value < 1.0) {
+      _fadeCtrl.forward();
     }
   }
 
@@ -149,12 +160,14 @@ class VideoCardState extends State<VideoCard>
 
   @override
   void dispose() {
-    _ctrl?.removeListener(_onCtrlUpdate);
-    _ctrl?.dispose();
-    _fadeCtrl.dispose();
     _hideTimer?.cancel();
     _gestureHideTimer?.cancel();
     _unlockBtnTimer?.cancel();
+    _leftSeekResetTimer?.cancel();
+    _rightSeekResetTimer?.cancel();
+    _ctrl?.removeListener(_onCtrlUpdate);
+    _ctrl?.dispose();
+    _fadeCtrl.dispose();
     WakelockPlus.disable();
     super.dispose();
   }
@@ -164,7 +177,15 @@ class VideoCardState extends State<VideoCard>
   void _autoHide() {
     _hideTimer?.cancel();
     _hideTimer = Timer(const Duration(seconds: 3), () {
-      if (mounted) {
+      if (!mounted) return;
+      // Jangan pernah sembunyikan saat terkunci atau panel kualitas terbuka.
+      if (_locked || _showQualityPanel) return;
+      if (_ctrl != null && _ctrl!.value.isBuffering) {
+        _autoHide();
+        return;
+      }
+      // Hanya auto-hide saat sedang memutar.
+      if (_ctrl != null && _ctrl!.value.isPlaying && _fadeCtrl.isCompleted) {
         _fadeCtrl.reverse();
       }
     });
@@ -179,6 +200,7 @@ class VideoCardState extends State<VideoCard>
   void _toggleControls() {
     if (_locked) return;
     if (_fadeCtrl.isCompleted) {
+      if (_ctrl != null && _ctrl!.value.isBuffering) return;
       _fadeCtrl.reverse();
       _hideTimer?.cancel();
     } else {
@@ -197,33 +219,43 @@ class VideoCardState extends State<VideoCard>
 
   Future<void> _seekForward() async {
     if (_ctrl == null) return;
+    final wasPlaying = _ctrl!.value.isPlaying;
     await _ctrl!.seekTo(_ctrl!.value.position + const Duration(seconds: 5));
-    if (_ctrl!.value.isPlaying) _ctrl!.play();
+    if (wasPlaying && mounted) _ctrl!.play();
     setState(() => _showRightRipple = true);
-    Future.delayed(const Duration(milliseconds: 550), () {
+    Future.delayed(const Duration(milliseconds: 800), () {
       if (mounted) setState(() => _showRightRipple = false);
     });
+    _accumulateSeek(false);
     _showControls();
     HapticFeedback.lightImpact();
   }
 
   Future<void> _seekBackward() async {
     if (_ctrl == null) return;
+    final wasPlaying = _ctrl!.value.isPlaying;
     final pos = _ctrl!.value.position - const Duration(seconds: 5);
     await _ctrl!.seekTo(pos < Duration.zero ? Duration.zero : pos);
-    if (_ctrl!.value.isPlaying) _ctrl!.play();
+    if (wasPlaying && mounted) _ctrl!.play();
     setState(() => _showLeftRipple = true);
-    Future.delayed(const Duration(milliseconds: 550), () {
+    Future.delayed(const Duration(milliseconds: 800), () {
       if (mounted) setState(() => _showLeftRipple = false);
     });
+    _accumulateSeek(true);
     _showControls();
     HapticFeedback.lightImpact();
   }
 
-  void _toggleSpeed() {
+  void _togglePlaybackSpeed() {
     if (_ctrl == null) return;
-    final cur = _ctrl!.value.playbackSpeed;
-    final next = cur == 1.0 ? 1.25 : cur == 1.25 ? 1.5 : cur == 1.5 ? 2.0 : 1.0;
+    final current = _ctrl!.value.playbackSpeed;
+    final double next = current == 1.0
+        ? 1.25
+        : current == 1.25
+            ? 1.5
+            : current == 1.5
+                ? 2.0
+                : 1.0;
     _ctrl!.setPlaybackSpeed(next);
     _showControls();
     setState(() {});
@@ -246,40 +278,56 @@ class VideoCardState extends State<VideoCard>
       });
     } else {
       _unlockBtnTimer?.cancel();
+      _showUnlockBtn = false;
       _showControls();
     }
   }
 
   void _toggleUnlockButton() {
     _unlockBtnTimer?.cancel();
-    setState(() => _showUnlockBtn = !_showUnlockBtn);
     if (_showUnlockBtn) {
+      setState(() => _showUnlockBtn = false);
+    } else {
+      setState(() => _showUnlockBtn = true);
       _unlockBtnTimer = Timer(const Duration(seconds: 3), () {
         if (mounted) setState(() => _showUnlockBtn = false);
       });
     }
   }
 
-  // ─── Gestures (brightness / volume) ──────────────────────────────────────
+  // ─── Gestures (brightness / volume) — horizontal ──────────────────────────
 
-  void _onVerticalDragUpdate(DragUpdateDetails d, bool isLeft) {
-    if (!widget.isFullscreen) return;
-    final delta = d.primaryDelta ?? 0;
+  void _onHorizontalDragUpdate(DragUpdateDetails details, bool isLeft) {
+    if (!_isFullscreen || _locked) return;
+    final delta = details.primaryDelta ?? 0;
+
+    // Dead zone 20px biar tidak kepicu tidak sengaja
     _gestureAccumDelta += delta;
     if (!_gestureActive) {
       if (_gestureAccumDelta.abs() < 20) return;
       _gestureActive = true;
     }
-    final change = -delta / 500;
+
+    // Geser ke kanan = naik, ke kiri = turun
+    final change = delta / 300;
+
     _gestureHideTimer?.cancel();
-    if (_fadeCtrl.isCompleted) { _hideTimer?.cancel(); _fadeCtrl.reverse(); }
+
+    // Sembunyikan controls selama gesture
+    if (_fadeCtrl.isCompleted) {
+      _hideTimer?.cancel();
+      _fadeCtrl.reverse();
+    }
+
     setState(() {
       _showGestureUI = true;
       _gestureType = isLeft ? 'brightness' : 'volume';
       if (isLeft) {
         _brightness = (_brightness + change).clamp(0.0, 1.0);
         _gestureValue = _brightness;
-        ScreenBrightness().setApplicationScreenBrightness(_brightness).catchError((_) {});
+        ScreenBrightness()
+            .setApplicationScreenBrightness(_brightness)
+            .catchError((_) {});
       } else {
         _volume = (_volume + change).clamp(0.0, 1.0);
         _gestureValue = _volume;
@@ -288,9 +336,10 @@ class VideoCardState extends State<VideoCard>
     });
   }
 
-  void _onVerticalDragEnd() {
+  void _onHorizontalDragEnd() {
     _gestureAccumDelta = 0.0;
     _gestureActive = false;
+    _gestureHideTimer?.cancel();
     _gestureHideTimer = Timer(const Duration(milliseconds: 800), () {
       if (mounted) setState(() => _showGestureUI = false);
     });
@@ -299,16 +348,14 @@ class VideoCardState extends State<VideoCard>
   // ─── Quality picker ───────────────────────────────────────────────────────
 
   void _openQualityPicker() {
+    if (widget.qualities.length <= 1) return;
+    _hideTimer?.cancel();
     if (widget.isFullscreen) {
       setState(() => _showQualityPanel = !_showQualityPanel);
-      if (_showQualityPanel) {
-        _hideTimer?.cancel();
-      } else {
-        _autoHide();
-      }
-      return;
+      if (!_showQualityPanel) _autoHide();
+    } else {
+      _showQualitySheet();
     }
-    _showQualitySheet();
   }
 
   void _selectQuality(int i) {
@@ -329,21 +376,42 @@ class VideoCardState extends State<VideoCard>
         mainAxisSize: MainAxisSize.min,
         children: [
           const SizedBox(height: 8),
-          Container(width: 36, height: 4,
-              decoration: BoxDecoration(color: Colors.white24, borderRadius: BorderRadius.circular(2))),
+          Container(
+            width: 36,
+            height: 4,
+            decoration: BoxDecoration(
+                color: Colors.white24, borderRadius: BorderRadius.circular(2)),
+          ),
           const SizedBox(height: 14),
-          const Text('Pilih Kualitas',
-              style: TextStyle(color: Colors.white, fontSize: 15, fontWeight: FontWeight.w700)),
+          const Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Icon(Icons.hd_outlined,
+                  color: Color(AppConstants.primaryColor), size: 18),
+              SizedBox(width: 8),
+              Text('Pilih Kualitas',
+                  style: TextStyle(
+                      color: Colors.white,
+                      fontSize: 15,
+                      fontWeight: FontWeight.w700)),
+            ],
+          ),
           const SizedBox(height: 8),
           ...List.generate(widget.qualities.length, (i) {
             final q = widget.qualities[i];
             final sel = i == widget.selectedQualityIndex;
             return ListTile(
-              leading: Icon(sel ? Icons.radio_button_checked : Icons.radio_button_off,
-                  color: sel ? const Color(AppConstants.primaryColor) : Colors.white38, size: 20),
+              leading: Icon(
+                  sel ? Icons.radio_button_checked : Icons.radio_button_off,
+                  color: sel
+                      ? const Color(AppConstants.primaryColor)
+                      : Colors.white38,
+                  size: 20),
               title: Text(q['label'] ?? 'Auto',
                   style: TextStyle(
-                    color: sel ? const Color(AppConstants.primaryColor) : Colors.white,
+                    color: sel
+                        ? const Color(AppConstants.primaryColor)
+                        : Colors.white,
                     fontWeight: sel ? FontWeight.w700 : FontWeight.normal,
                   )),
               onTap: () {
@@ -369,112 +437,37 @@ class VideoCardState extends State<VideoCard>
     return h > 0 ? '$h:$m:$s' : '$m:$s';
   }
 
-  Widget _buildQualityPanel() {
-    const panelW = 280.0;
-    return Align(
-      alignment: Alignment.centerRight,
-      child: AnimatedContainer(
-        duration: const Duration(milliseconds: 280),
-        curve: Curves.easeInOut,
-        width: _showQualityPanel ? panelW : 0,
-        clipBehavior: Clip.hardEdge,
-        decoration: BoxDecoration(
-          color: const Color(0xFF0D0D12).withValues(alpha: 0.98),
-          border: Border(
-            left: BorderSide(color: Colors.white.withValues(alpha: 0.1)),
-          ),
-        ),
-        child: OverflowBox(
-          minWidth: panelW,
-          maxWidth: panelW,
-          alignment: Alignment.centerLeft,
-          child: SafeArea(
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Padding(
-                  padding: const EdgeInsets.fromLTRB(16, 16, 8, 8),
-                  child: Row(
-                    children: [
-                      const Icon(Icons.hd_outlined, color: Colors.white, size: 18),
-                      const SizedBox(width: 8),
-                      const Text(
-                        'Kualitas',
-                        style: TextStyle(
-                          color: Colors.white,
-                          fontSize: 14,
-                          fontWeight: FontWeight.w700,
-                        ),
-                      ),
-                      const Spacer(),
-                      IconButton(
-                        onPressed: () {
-                          setState(() => _showQualityPanel = false);
-                          _autoHide();
-                        },
-                        constraints: const BoxConstraints(),
-                        padding: const EdgeInsets.all(8),
-                        icon: const Icon(Icons.close_rounded,
-                            color: Colors.white54, size: 18),
-                      ),
-                    ],
-                  ),
-                ),
-                const Divider(color: Colors.white10, height: 1),
-                Padding(
-                  padding: const EdgeInsets.all(16),
-                  child: Wrap(
-                    spacing: 8,
-                    runSpacing: 8,
-                    children: List.generate(widget.qualities.length, (i) {
-                      final sel = i == widget.selectedQualityIndex;
-                      final label = widget.qualities[i]['label'] ?? 'Auto';
-                      return GestureDetector(
-                        onTap: () => _selectQuality(i),
-                        child: AnimatedContainer(
-                          duration: const Duration(milliseconds: 180),
-                          padding: const EdgeInsets.symmetric(
-                              horizontal: 12, vertical: 8),
-                          decoration: BoxDecoration(
-                            color: sel
-                                ? const Color(AppConstants.primaryColor)
-                                : Colors.white.withValues(alpha: 0.1),
-                            borderRadius: BorderRadius.circular(6),
-                            border: Border.all(
-                              color: sel
-                                  ? Colors.white.withValues(alpha: 0.24)
-                                  : Colors.transparent,
-                            ),
-                          ),
-                          child: Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              if (sel) ...[
-                                const Icon(Icons.check_rounded,
-                                    color: Color(AppConstants.primaryFgColor),
-                                    size: 14),
-                                const SizedBox(width: 4),
-                              ],
-                              Text(
-                                label,
-                                style: TextStyle(
-                                  color: sel
-                                      ? const Color(AppConstants.primaryFgColor)
-                                      : Colors.white70,
-                                  fontSize: 12,
-                                  fontWeight: FontWeight.w700,
-                                ),
-                              ),
-                            ],
-                          ),
-                        ),
-                      );
-                    }),
-                  ),
-                ),
-              ],
-            ),
-          ),
+  // Seek accumulator untuk gaya YouTube "+10s" dll
+  void _accumulateSeek(bool isLeft) {
+    if (isLeft) {
+      _leftSeekResetTimer?.cancel();
+      setState(() => _leftSeekCount++);
+      _leftSeekResetTimer = Timer(const Duration(milliseconds: 800), () {
+        if (mounted) setState(() => _leftSeekCount = 0);
+      });
+    } else {
+      _rightSeekResetTimer?.cancel();
+      setState(() => _rightSeekCount++);
+      _rightSeekResetTimer = Timer(const Duration(milliseconds: 800), () {
+        if (mounted) setState(() => _rightSeekCount = 0);
+      });
+    }
+  }
+
+  // Plain icon button (target style — no background box).
+  Widget _iconBtn(IconData icon,
+      {VoidCallback? onTap, bool enabled = true, double? size}) {
+    final s = size ?? (_isFullscreen ? 28.0 : 26.0);
+    return GestureDetector(
+      onTap: enabled ? onTap : null,
+      behavior: HitTestBehavior.opaque,
+      child: Padding(
+        padding: const EdgeInsets.symmetric(vertical: 4),
+        child: Icon(
+          icon,
+          color: enabled ? Colors.white : Colors.white.withValues(alpha: 0.3),
+          size: s,
+          shadows: const [Shadow(color: Colors.black54, blurRadius: 8)],
         ),
       ),
     );
@@ -484,13 +477,15 @@ class VideoCardState extends State<VideoCard>
 
   @override
   Widget build(BuildContext context) {
+    final ready = _isInitialized && _ctrl != null;
+
     return Container(
       color: Colors.black,
       child: Stack(
         fit: StackFit.expand,
         children: [
           // Video / thumbnail
-          if (_isInitialized && _ctrl != null)
+          if (ready)
             ValueListenableBuilder<VideoPlayerValue>(
               valueListenable: _ctrl!,
               builder: (_, v, __) {
@@ -513,74 +508,95 @@ class VideoCardState extends State<VideoCard>
               },
             )
           else if (widget.thumbnail != null)
-            Image.network(AppConstants.proxyImage(widget.thumbnail), fit: BoxFit.cover,
+            Image.network(AppConstants.proxyImage(widget.thumbnail),
+                fit: BoxFit.cover,
                 errorBuilder: (_, __, ___) => Container(color: Colors.black))
           else
             Container(color: Colors.black),
 
+          // Gesture zones — horizontal drag (kiri brightness, kanan volume)
+          if (ready && !_hasError)
+            Row(
+              children: [
+                Expanded(
+                  child: GestureDetector(
+                    onTap: _toggleControls,
+                    onDoubleTap: _seekBackward,
+                    onHorizontalDragUpdate: (d) =>
+                        _onHorizontalDragUpdate(d, true),
+                    onHorizontalDragEnd: (_) => _onHorizontalDragEnd(),
+                    onHorizontalDragCancel: _onHorizontalDragEnd,
+                    behavior: HitTestBehavior.opaque,
+                    child: const SizedBox.expand(),
+                  ),
+                ),
+                SizedBox(
+                  width: 100,
+                  height: double.infinity,
+                  child: GestureDetector(
+                    onTap: _toggleControls,
+                    onDoubleTap: _togglePlay,
+                    behavior: HitTestBehavior.opaque,
+                    child: const SizedBox.expand(),
+                  ),
+                ),
+                Expanded(
+                  child: GestureDetector(
+                    onTap: _toggleControls,
+                    onDoubleTap: _seekForward,
+                    onHorizontalDragUpdate: (d) =>
+                        _onHorizontalDragUpdate(d, false),
+                    onHorizontalDragEnd: (_) => _onHorizontalDragEnd(),
+                    onHorizontalDragCancel: _onHorizontalDragEnd,
+                    behavior: HitTestBehavior.opaque,
+                    child: const SizedBox.expand(),
+                  ),
+                ),
+              ],
+            ),
+
           // Loading
           if (!_isInitialized && !_hasError)
-            const Center(child: CircularProgressIndicator(
-                color: Color(AppConstants.primaryColor), strokeWidth: 2.5)),
+            const Center(
+                child: CircularProgressIndicator(
+                    color: Color(AppConstants.primaryColor), strokeWidth: 2.5)),
 
           // Error
           if (_hasError) _buildError(),
-
-          // Gesture zones (only when not errored)
-          if (!_hasError)
-            Row(children: [
-              Expanded(child: GestureDetector(
-                onTap: _toggleControls,
-                onDoubleTap: _seekBackward,
-                onVerticalDragUpdate: (d) => _onVerticalDragUpdate(d, true),
-                onVerticalDragEnd: (_) => _onVerticalDragEnd(),
-                behavior: HitTestBehavior.opaque,
-                child: const SizedBox.expand(),
-              )),
-              SizedBox(width: 100, height: double.infinity,
-                child: GestureDetector(
-                  onTap: _toggleControls,
-                  onDoubleTap: _togglePlay,
-                  behavior: HitTestBehavior.opaque,
-                  child: const SizedBox.expand(),
-                )),
-              Expanded(child: GestureDetector(
-                onTap: _toggleControls,
-                onDoubleTap: _seekForward,
-                onVerticalDragUpdate: (d) => _onVerticalDragUpdate(d, false),
-                onVerticalDragEnd: (_) => _onVerticalDragEnd(),
-                behavior: HitTestBehavior.opaque,
-                child: const SizedBox.expand(),
-              )),
-            ]),
 
           // Seek ripples
           if (_showLeftRipple) _buildRipple(isLeft: true),
           if (_showRightRipple) _buildRipple(isLeft: false),
 
-          // Gesture indicator (brightness / volume)
+          // Gesture indicator (pill horizontal, di bawah title)
           if (_showGestureUI)
             Positioned(
-              left: _gestureType == 'brightness' ? 24 : null,
-              right: _gestureType == 'volume' ? 24 : null,
-              top: 0, bottom: 0,
-              child: Center(child: _buildGestureIndicator()),
+              top: _isFullscreen ? 60 : 48,
+              left: 0,
+              right: 0,
+              child: IgnorePointer(
+                child: Center(child: _buildGestureIndicator()),
+              ),
             ),
 
           // Controls overlay
-          if (!_hasError)
+          if (ready && !_hasError)
             AnimatedBuilder(
               animation: _fadeCtrl,
               builder: (_, child) => FadeTransition(
                 opacity: _fadeAnim,
-                child: IgnorePointer(ignoring: _fadeCtrl.value < 0.1, child: child!),
+                child:
+                    IgnorePointer(ignoring: _fadeCtrl.value < 0.1, child: child!),
               ),
-              child: _buildOverlay(),
+              child: RepaintBoundary(child: _buildOverlay()),
             ),
 
           // Thin progress bar when controls hidden
-          if (!_hasError)
-            Positioned(bottom: 0, left: 0, right: 0,
+          if (ready && !_hasError)
+            Positioned(
+              bottom: 0,
+              left: 0,
+              right: 0,
               child: AnimatedBuilder(
                 animation: _fadeCtrl,
                 builder: (_, __) {
@@ -588,80 +604,56 @@ class VideoCardState extends State<VideoCard>
                   if (opacity == 0.0) return const SizedBox.shrink();
                   return Opacity(
                     opacity: opacity,
-                    child: _ctrl != null
-                        ? ValueListenableBuilder(
-                            valueListenable: _ctrl!,
-                            builder: (_, v, __) {
-                              final p = v.duration.inMilliseconds > 0
-                                  ? v.position.inMilliseconds / v.duration.inMilliseconds
-                                  : 0.0;
-                              return _ThinProgressBar(progress: p.clamp(0.0, 1.0));
-                            })
-                        : const SizedBox.shrink(),
+                    child: ValueListenableBuilder(
+                      valueListenable: _ctrl!,
+                      builder: (_, v, __) {
+                        final p = v.duration.inMilliseconds > 0
+                            ? v.position.inMilliseconds /
+                                v.duration.inMilliseconds
+                            : 0.0;
+                        return _ThinProgressBar(progress: p.clamp(0.0, 1.0));
+                      },
+                    ),
                   );
                 },
-              )),
+              ),
+            ),
 
-          // Lock overlay (fullscreen)
-          if (widget.isFullscreen && _locked)
+          // Quality sidebar (fullscreen)
+          if (_isFullscreen) _buildQualitySidebar(),
+
+          // Lock overlay (fullscreen only) — gaya YouTube
+          if (_isFullscreen && _locked)
             Positioned.fill(
               child: GestureDetector(
                 behavior: HitTestBehavior.opaque,
                 onTap: _toggleUnlockButton,
-                child: Stack(children: [
-                  if (_showUnlockBtn) ...[
-                    Center(
+                child: Center(
+                  child: AnimatedOpacity(
+                    opacity: _showUnlockBtn ? 1.0 : 0.0,
+                    duration: const Duration(milliseconds: 200),
+                    child: IgnorePointer(
+                      ignoring: !_showUnlockBtn,
                       child: GestureDetector(
                         onTap: _toggleLock,
-                        child: Container(
-                          width: 72, height: 72,
-                          decoration: BoxDecoration(
-                            color: Colors.black.withValues(alpha: 0.65),
-                            shape: BoxShape.circle,
-                            border: Border.all(
-                              color: const Color(AppConstants.primaryColor).withValues(alpha: 0.6),
-                              width: 2,
-                            ),
-                          ),
-                          child: const Icon(Icons.lock_open_rounded,
-                              color: Color(AppConstants.primaryColor), size: 32),
-                        ),
-                      ),
-                    ),
-                    Positioned(
-                      left: 24, bottom: 24,
-                      child: GestureDetector(
-                        onTap: _toggleLock,
-                        child: Container(
-                          height: 44,
-                          padding: const EdgeInsets.symmetric(horizontal: 16),
-                          decoration: BoxDecoration(
-                            color: Colors.black.withValues(alpha: 0.7),
-                            borderRadius: BorderRadius.circular(12),
-                            border: Border.all(
-                              color: const Color(AppConstants.primaryColor).withValues(alpha: 0.5),
-                            ),
-                          ),
-                          child: const Row(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Icon(Icons.lock_rounded, color: Color(AppConstants.primaryColor), size: 16),
-                              SizedBox(width: 8),
-                              Text('Buka Kunci', style: TextStyle(
-                                  color: Color(AppConstants.primaryColor),
-                                  fontSize: 13, fontWeight: FontWeight.w700)),
+                        behavior: HitTestBehavior.opaque,
+                        child: const Padding(
+                          padding: EdgeInsets.all(24),
+                          child: Icon(
+                            Icons.lock_rounded,
+                            color: Colors.white,
+                            size: 40,
+                            shadows: [
+                              Shadow(color: Colors.black87, blurRadius: 12)
                             ],
                           ),
                         ),
                       ),
                     ),
-                  ],
-                ]),
+                  ),
+                ),
               ),
             ),
-
-          // Quality panel — fullscreen sidebar (miruapp-style)
-          if (widget.isFullscreen) _buildQualityPanel(),
         ],
       ),
     );
@@ -677,188 +669,220 @@ class VideoCardState extends State<VideoCard>
         final progress = dur.inMilliseconds > 0
             ? pos.inMilliseconds / dur.inMilliseconds
             : 0.0;
+        final hasQuality = widget.qualities.length > 1;
 
         return Stack(fit: StackFit.expand, children: [
           // Gradient scrim
-          IgnorePointer(child: DecoratedBox(decoration: BoxDecoration(
-            gradient: LinearGradient(
-              begin: Alignment.topCenter,
-              end: Alignment.bottomCenter,
-              colors: [
-                Colors.black.withValues(alpha: 0.35),
-                Colors.transparent,
-                Colors.transparent,
-                Colors.black.withValues(alpha: 0.8),
-              ],
-              stops: const [0, 0.3, 0.55, 1],
-            ),
-          ))),
-
-          // Title — fullscreen only, compact pill (hugs text)
-          if (widget.isFullscreen && widget.title != null)
-            Positioned(
-              top: 12,
-              left: 70,
-              right: 70,
-              child: Align(
-                alignment: Alignment.topCenter,
-                child: ClipRRect(
-                  borderRadius: BorderRadius.circular(20),
-                  child: BackdropFilter(
-                    filter: ui.ImageFilter.blur(sigmaX: 10, sigmaY: 10),
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
-                      decoration: BoxDecoration(
-                        color: Colors.black.withValues(alpha: 0.4),
-                        borderRadius: BorderRadius.circular(20),
-                        border: Border.all(color: Colors.white.withValues(alpha: 0.15)),
-                      ),
-                      child: Text(
-                        widget.title!,
-                        textAlign: TextAlign.center,
-                        maxLines: 1,
-                        overflow: TextOverflow.ellipsis,
-                        style: const TextStyle(
-                          color: Colors.white,
-                          fontSize: 13,
-                          fontWeight: FontWeight.w700,
-                          letterSpacing: 0.3,
-                        ),
-                      ),
-                    ),
-                  ),
+          IgnorePointer(
+            child: DecoratedBox(
+              decoration: BoxDecoration(
+                gradient: LinearGradient(
+                  begin: Alignment.topCenter,
+                  end: Alignment.bottomCenter,
+                  colors: [
+                    Colors.black.withValues(alpha: 0.5),
+                    Colors.transparent,
+                    Colors.transparent,
+                    Colors.black.withValues(alpha: 0.7),
+                  ],
+                  stops: const [0, 0.25, 0.55, 1],
                 ),
-              ),
-            ),
-
-          // Play/Pause center
-          Center(
-            child: GestureDetector(
-              onTap: _togglePlay,
-              child: Container(
-                width: widget.isFullscreen ? 72 : 54,
-                height: widget.isFullscreen ? 72 : 54,
-                decoration: BoxDecoration(
-                  color: Colors.black.withValues(alpha: 0.5),
-                  shape: BoxShape.circle,
-                  border: Border.all(color: Colors.white.withValues(alpha: 0.2)),
-                ),
-                child: value.isBuffering
-                    ? Padding(
-                        padding: EdgeInsets.all(widget.isFullscreen ? 20 : 14),
-                        child: CircularProgressIndicator(
-                            color: Colors.white,
-                            strokeWidth: widget.isFullscreen ? 3 : 2.5))
-                    : Padding(
-                        padding: EdgeInsets.only(left: value.isPlaying ? 0 : (widget.isFullscreen ? 4 : 3)),
-                        child: Icon(
-                          value.isPlaying ? Icons.pause_rounded : Icons.play_arrow_rounded,
-                          color: Colors.white,
-                          size: widget.isFullscreen ? 44 : 28,
-                        )),
               ),
             ),
           ),
 
-          // Bottom controls
+          // ── Top bar: spacer + title pill + quality icon ──────────────
           Positioned(
-            bottom: 0, left: 0, right: 0,
+            top: 0,
+            left: 0,
+            right: 0,
             child: Padding(
               padding: EdgeInsets.fromLTRB(
-                widget.isFullscreen ? 32 : 12, 0,
-                widget.isFullscreen ? 32 : 12,
-                widget.isFullscreen ? 24 : 10),
-              child: Column(mainAxisSize: MainAxisSize.min, children: [
-                // Time
-                Row(children: [
-                  Text(
-                    '${_fmt(pos)} / ${_fmt(dur)}',
-                    style: TextStyle(
-                        color: Colors.white,
-                        fontSize: widget.isFullscreen ? 14 : 12,
-                        fontWeight: FontWeight.w500),
+                _isFullscreen ? 20 : 10,
+                _isFullscreen ? 16 : 8,
+                _isFullscreen ? 20 : 10,
+                0,
+              ),
+              child: Row(
+                children: [
+                  SizedBox(width: hasQuality ? 30 : 0),
+                  Expanded(
+                    child: Center(
+                      child: TweenAnimationBuilder<double>(
+                        key: ValueKey(widget.title),
+                        tween: Tween(begin: 0.0, end: 1.0),
+                        duration: const Duration(milliseconds: 300),
+                        builder: (_, opacity, child) =>
+                            Opacity(opacity: opacity, child: child),
+                        child: Container(
+                          padding: EdgeInsets.symmetric(
+                              horizontal: _isFullscreen ? 14 : 10,
+                              vertical: _isFullscreen ? 6 : 3),
+                          decoration: BoxDecoration(
+                            color: Colors.black.withValues(alpha: 0.25),
+                            borderRadius: BorderRadius.circular(20),
+                            border: Border.all(
+                              color: Colors.white.withValues(alpha: 0.15),
+                            ),
+                          ),
+                          child: Text(
+                            widget.title ?? '',
+                            maxLines: 1,
+                            overflow: TextOverflow.ellipsis,
+                            textAlign: TextAlign.center,
+                            style: TextStyle(
+                              color: Colors.white,
+                              fontSize: _isFullscreen ? 14 : 11,
+                              fontWeight: FontWeight.w600,
+                              shadows: const [
+                                Shadow(color: Colors.black54, blurRadius: 8),
+                              ],
+                            ),
+                          ),
+                        ),
+                      ),
+                    ),
                   ),
-                ]),
-                const SizedBox(height: 6),
+                  if (hasQuality)
+                    _iconBtn(Icons.hd_outlined, onTap: _openQualityPicker)
+                  else
+                    const SizedBox(width: 0),
+                ],
+              ),
+            ),
+          ),
 
-                // Progress bar
-                _VideoProgressBar(
-                  progress: progress.clamp(0.0, 1.0),
-                  buffered: value.buffered,
-                  duration: dur,
-                  onSeek: (v) {
-                    _ctrl!.seekTo(Duration(milliseconds: (v * dur.inMilliseconds).round()));
-                    _showControls();
-                  },
-                ),
-                const SizedBox(height: 4),
+          // ── Center play/pause (plain icon) ───────────────────────────
+          Center(
+            child: GestureDetector(
+              onTap: _togglePlay,
+              child: value.isBuffering
+                  ? SizedBox(
+                      width: _isFullscreen ? 48 : 36,
+                      height: _isFullscreen ? 48 : 36,
+                      child: CircularProgressIndicator(
+                        color: Colors.white,
+                        strokeWidth: _isFullscreen ? 3 : 2.5,
+                      ),
+                    )
+                  : Icon(
+                      value.isPlaying
+                          ? Icons.pause_rounded
+                          : Icons.play_arrow_rounded,
+                      color: Colors.white,
+                      size: _isFullscreen ? 64 : 48,
+                      shadows: const [
+                        Shadow(color: Colors.black54, blurRadius: 16),
+                      ],
+                    ),
+            ),
+          ),
 
-                // Button row
-                Row(children: [
-                  _Btn(Icons.skip_previous_rounded,
-                      onTap: widget.onPrev, enabled: widget.hasPrev,
-                      isFullscreen: widget.isFullscreen),
-                  SizedBox(width: widget.isFullscreen ? 8 : 3),
-                  _Btn(
-                    value.isPlaying ? Icons.pause_rounded : Icons.play_arrow_rounded,
-                    onTap: _togglePlay, isFullscreen: widget.isFullscreen),
-                  SizedBox(width: widget.isFullscreen ? 8 : 3),
-                  _Btn(Icons.skip_next_rounded,
-                      onTap: widget.onNext, enabled: widget.hasNext,
-                      isFullscreen: widget.isFullscreen),
-                  const Spacer(),
-                  ..._trailingButtons(value),
-                ]),
-              ]),
+          // ── Bottom controls ──────────────────────────────────────────
+          Positioned(
+            bottom: 0,
+            left: 0,
+            right: 0,
+            child: Padding(
+              padding: EdgeInsets.fromLTRB(
+                _isFullscreen ? 20 : 10,
+                0,
+                _isFullscreen ? 20 : 10,
+                _isFullscreen ? 20 : 8,
+              ),
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  // Progress bar
+                  _VideoProgressBar(
+                    progress: progress.clamp(0.0, 1.0),
+                    buffered: value.buffered,
+                    duration: dur,
+                    onSeek: (v) {
+                      _ctrl!.seekTo(Duration(
+                          milliseconds: (v * dur.inMilliseconds).round()));
+                      _showControls();
+                    },
+                  ),
+
+                  SizedBox(height: _isFullscreen ? 2 : 0),
+
+                  // Controls row
+                  Row(
+                    crossAxisAlignment: CrossAxisAlignment.center,
+                    children: [
+                      _iconBtn(Icons.skip_previous_rounded,
+                          onTap: widget.onPrev, enabled: widget.hasPrev),
+                      SizedBox(width: _isFullscreen ? 8 : 4),
+                      _iconBtn(
+                        value.isPlaying
+                            ? Icons.pause_rounded
+                            : Icons.play_arrow_rounded,
+                        onTap: _togglePlay,
+                        size: _isFullscreen ? 32 : 24,
+                      ),
+                      SizedBox(width: _isFullscreen ? 8 : 4),
+                      _iconBtn(Icons.skip_next_rounded,
+                          onTap: widget.onNext, enabled: widget.hasNext),
+                      SizedBox(width: _isFullscreen ? 12 : 6),
+                      // Time
+                      Text(
+                        '${_fmt(pos)} / ${_fmt(dur)}',
+                        style: TextStyle(
+                          color: Colors.white,
+                          fontSize: _isFullscreen ? 13 : 11,
+                          fontWeight: FontWeight.w500,
+                          shadows: const [
+                            Shadow(color: Colors.black54, blurRadius: 6),
+                          ],
+                        ),
+                      ),
+                      const Spacer(),
+                      // Lock (fullscreen only)
+                      if (_isFullscreen) ...[
+                        _iconBtn(
+                          _locked
+                              ? Icons.lock_rounded
+                              : Icons.lock_open_rounded,
+                          onTap: _toggleLock,
+                          size: 24,
+                        ),
+                        const SizedBox(width: 8),
+                      ],
+                      // Speed
+                      GestureDetector(
+                        onTap: _togglePlaybackSpeed,
+                        child: Text(
+                          value.playbackSpeed != 1.0
+                              ? '${value.playbackSpeed.toString().replaceAll('.0', '')}x'
+                              : '1x',
+                          style: TextStyle(
+                            color: Colors.white,
+                            fontSize: _isFullscreen ? 14 : 12,
+                            fontWeight: FontWeight.w700,
+                            shadows: const [
+                              Shadow(color: Colors.black54, blurRadius: 6),
+                            ],
+                          ),
+                        ),
+                      ),
+                      SizedBox(width: _isFullscreen ? 12 : 8),
+                      // Fullscreen
+                      _iconBtn(
+                        _isFullscreen
+                            ? Icons.fullscreen_exit_rounded
+                            : Icons.fullscreen_rounded,
+                        onTap: widget.onFullscreen ?? () {},
+                      ),
+                    ],
+                  ),
+                ],
+              ),
             ),
           ),
         ]);
       },
     );
-  }
-
-  List<Widget> _trailingButtons(VideoPlayerValue value) {
-    final gap = widget.isFullscreen ? 8.0 : 4.0;
-    final buttons = <Widget>[
-      if (widget.isFullscreen) ...[
-        _Btn(_locked ? Icons.lock_rounded : Icons.lock_open_rounded,
-            onTap: _toggleLock, isFullscreen: true),
-        SizedBox(width: gap),
-      ],
-      if (widget.qualities.length > 1) ...[
-        _Btn(Icons.hd_outlined,
-            onTap: _openQualityPicker,
-            // Only show label in fullscreen — portrait is too narrow
-            label: widget.isFullscreen
-                ? widget.qualities[widget.selectedQualityIndex
-                    .clamp(0, widget.qualities.length - 1)]["label"]
-                : null,
-            isFullscreen: widget.isFullscreen),
-        SizedBox(width: gap),
-      ],
-      _Btn(Icons.speed_rounded,
-          onTap: _toggleSpeed,
-          label: widget.isFullscreen && value.playbackSpeed != 1.0
-              ? "${value.playbackSpeed.toString().replaceAll(".0", "")}x"
-              : null,
-          isFullscreen: widget.isFullscreen),
-      SizedBox(width: gap),
-      _Btn(
-          widget.isFullscreen
-              ? Icons.fullscreen_exit_rounded
-              : Icons.fullscreen_rounded,
-          onTap: widget.onFullscreen,
-          isFullscreen: widget.isFullscreen),
-    ];
-
-    // Keep some spacing even when there's no quality button in non-fullscreen mode
-    if (!widget.isFullscreen && widget.qualities.length <= 1) {
-      // Replace the gap with a smaller spacer when there's no quality button
-      buttons.removeAt(buttons.length - 2);
-      buttons.insert(buttons.length - 1, const SizedBox(width: 8));
-    }
-
-    return buttons;
   }
 
   Widget _buildError() {
@@ -870,126 +894,250 @@ class VideoCardState extends State<VideoCard>
           children: [
             Icon(Icons.error_outline, color: Colors.white54, size: 48),
             SizedBox(height: 16),
-            Text('Error loading video', style: TextStyle(color: Colors.white70, fontSize: 16)),
+            Text('Error loading video',
+                style: TextStyle(color: Colors.white70, fontSize: 16)),
           ],
         ),
       ),
     );
   }
 
-  Widget _buildRipple({required bool isLeft}) {
-    return Positioned(
-      left: isLeft ? 0 : null, right: isLeft ? null : 0,
-      top: 0, bottom: 0,
-      width: MediaQuery.of(context).size.width * 0.42,
-      child: TweenAnimationBuilder<double>(
-        tween: Tween(begin: 1.0, end: 0.0),
-        duration: const Duration(milliseconds: 550),
-        builder: (_, v, __) => Opacity(
-          opacity: v,
-          child: Container(
-            decoration: BoxDecoration(
-              gradient: RadialGradient(
-                center: isLeft ? Alignment.centerRight : Alignment.centerLeft,
-                radius: 1.2,
-                colors: [Colors.white.withValues(alpha: 0.15), Colors.transparent],
-              ),
-            ),
-            child: Center(child: Column(mainAxisSize: MainAxisSize.min, children: [
-              Icon(isLeft ? Icons.replay_5_rounded : Icons.forward_5_rounded,
-                  color: Colors.white.withValues(alpha: 0.9), size: 36),
-              const SizedBox(height: 4),
-              const Text('5s', style: TextStyle(
-                  color: Colors.white70,
-                  fontSize: 12, fontWeight: FontWeight.w700)),
-            ])),
-          ),
-        ),
-      ),
-    );
-  }
-
+  // Indikator brightness/volume: pill horizontal di bawah title
   Widget _buildGestureIndicator() {
     final isBrightness = _gestureType == 'brightness';
     final icon = isBrightness
-        ? (_gestureValue > 0.5 ? Icons.brightness_high_rounded : Icons.brightness_low_rounded)
-        : (_gestureValue > 0.5 ? Icons.volume_up_rounded
-            : (_gestureValue > 0 ? Icons.volume_down_rounded : Icons.volume_off_rounded));
+        ? (_gestureValue > 0.5
+            ? Icons.brightness_high_rounded
+            : Icons.brightness_low_rounded)
+        : (_gestureValue > 0.5
+            ? Icons.volume_up_rounded
+            : (_gestureValue > 0
+                ? Icons.volume_down_rounded
+                : Icons.volume_off_rounded));
+
+    final percent = (_gestureValue * 100).round();
 
     return Container(
-      width: 36,
-      padding: const EdgeInsets.symmetric(vertical: 12, horizontal: 10),
+      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
       decoration: BoxDecoration(
-        color: Colors.black.withValues(alpha: 0.6),
+        color: Colors.black.withValues(alpha: 0.5),
         borderRadius: BorderRadius.circular(20),
-        border: Border.all(color: Colors.white.withValues(alpha: 0.15)),
       ),
-      child: Column(mainAxisSize: MainAxisSize.min, children: [
-        Icon(icon, color: Colors.white, size: 18),
-        const SizedBox(height: 10),
-        SizedBox(
-          height: 100, width: 4,
-          child: ClipRRect(
-            borderRadius: BorderRadius.circular(4),
-            child: Stack(alignment: Alignment.bottomCenter, children: [
-              Container(color: Colors.white.withValues(alpha: 0.2)),
-              FractionallySizedBox(
-                heightFactor: _gestureValue,
-                child: Container(
-                  decoration: BoxDecoration(
-                    color: const Color(AppConstants.primaryColor),
-                    borderRadius: BorderRadius.circular(4),
+      child: Row(
+        mainAxisSize: MainAxisSize.min,
+        children: [
+          Icon(icon, color: Colors.white, size: 18),
+          const SizedBox(width: 10),
+          SizedBox(
+            width: 110,
+            height: 4,
+            child: ClipRRect(
+              borderRadius: BorderRadius.circular(4),
+              child: Stack(
+                children: [
+                  Container(color: Colors.white.withValues(alpha: 0.3)),
+                  FractionallySizedBox(
+                    alignment: Alignment.centerLeft,
+                    widthFactor: _gestureValue.clamp(0.0, 1.0),
+                    child: Container(
+                        color: const Color(AppConstants.primaryColor)),
+                  ),
+                ],
+              ),
+            ),
+          ),
+          const SizedBox(width: 10),
+          SizedBox(
+            width: 38,
+            child: Text(
+              '$percent%',
+              textAlign: TextAlign.right,
+              style: const TextStyle(
+                color: Colors.white,
+                fontSize: 12,
+                fontWeight: FontWeight.w700,
+              ),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildRipple({required bool isLeft}) {
+    final count = isLeft ? _leftSeekCount : _rightSeekCount;
+    final secs = count * 5;
+    final label = isLeft ? '- ${secs}s' : '+ ${secs}s';
+
+    return Positioned(
+      left: isLeft ? 0 : null,
+      right: isLeft ? null : 0,
+      top: 0,
+      bottom: 0,
+      width: MediaQuery.of(context).size.width * 0.42,
+      child: TweenAnimationBuilder<double>(
+        key: ValueKey('${isLeft}_$count'),
+        tween: Tween(begin: 1.0, end: 0.0),
+        duration: const Duration(milliseconds: 700),
+        builder: (_, opacity, __) => Opacity(
+          opacity: opacity.clamp(0.0, 1.0),
+          child: Center(
+            child: Row(
+              mainAxisSize: MainAxisSize.min,
+              mainAxisAlignment:
+                  isLeft ? MainAxisAlignment.start : MainAxisAlignment.end,
+              children: isLeft
+                  ? [
+                      const Icon(Icons.chevron_left_rounded,
+                          color: Colors.white, size: 28),
+                      const SizedBox(width: 2),
+                      Text(
+                        label,
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 18,
+                          fontWeight: FontWeight.w600,
+                          shadows: [
+                            Shadow(color: Colors.black54, blurRadius: 8),
+                          ],
+                        ),
+                      ),
+                    ]
+                  : [
+                      Text(
+                        label,
+                        style: const TextStyle(
+                          color: Colors.white,
+                          fontSize: 18,
+                          fontWeight: FontWeight.w600,
+                          shadows: [
+                            Shadow(color: Colors.black54, blurRadius: 8),
+                          ],
+                        ),
+                      ),
+                      const SizedBox(width: 2),
+                      const Icon(Icons.chevron_right_rounded,
+                          color: Colors.white, size: 28),
+                    ],
+            ),
+          ),
+        ),
+      ),
+    );
+  }
+
+  // Quality sidebar (fullscreen) — mirip episode sidebar EcchiZone
+  Widget _buildQualitySidebar() {
+    return Align(
+      alignment: Alignment.centerRight,
+      child: AnimatedContainer(
+        duration: const Duration(milliseconds: 280),
+        curve: Curves.easeInOut,
+        width: _showQualityPanel ? 320 : 0,
+        clipBehavior: Clip.hardEdge,
+        decoration: BoxDecoration(
+          color: const Color(0xFF0D0D12).withValues(alpha: 0.97),
+          border: Border(
+            left: BorderSide(color: Colors.white.withValues(alpha: 0.08)),
+          ),
+        ),
+        child: OverflowBox(
+          minWidth: 320,
+          maxWidth: 320,
+          alignment: Alignment.centerLeft,
+          child: Column(
+            crossAxisAlignment: CrossAxisAlignment.start,
+            children: [
+              // Header
+              Padding(
+                padding: const EdgeInsets.fromLTRB(16, 20, 8, 12),
+                child: Row(
+                  children: [
+                    const Icon(Icons.hd_outlined,
+                        color: Color(AppConstants.primaryColor), size: 20),
+                    const SizedBox(width: 8),
+                    const Text('Kualitas',
+                        style: TextStyle(
+                            color: Colors.white,
+                            fontSize: 16,
+                            fontWeight: FontWeight.w900)),
+                    const Spacer(),
+                    IconButton(
+                      onPressed: () {
+                        setState(() => _showQualityPanel = false);
+                        _autoHide();
+                      },
+                      icon: const Icon(Icons.close_rounded,
+                          color: Colors.white54, size: 20),
+                      padding: const EdgeInsets.all(8),
+                      constraints: const BoxConstraints(),
+                    ),
+                  ],
+                ),
+              ),
+              Divider(color: Colors.white.withValues(alpha: 0.08), height: 1),
+
+              Expanded(
+                child: SingleChildScrollView(
+                  physics: const BouncingScrollPhysics(),
+                  child: Padding(
+                    padding: const EdgeInsets.fromLTRB(16, 20, 16, 40),
+                    child: GridView.builder(
+                      shrinkWrap: true,
+                      physics: const NeverScrollableScrollPhysics(),
+                      gridDelegate:
+                          const SliverGridDelegateWithFixedCrossAxisCount(
+                        crossAxisCount: 3,
+                        crossAxisSpacing: 10,
+                        mainAxisSpacing: 10,
+                        childAspectRatio: 2.8,
+                      ),
+                      itemCount: widget.qualities.length,
+                      itemBuilder: (ctx, i) {
+                        final sel = i == widget.selectedQualityIndex;
+                        final label = widget.qualities[i]['label'] ?? 'Auto';
+                        return GestureDetector(
+                          onTap: () => _selectQuality(i),
+                          child: Container(
+                            padding:
+                                const EdgeInsets.symmetric(horizontal: 8),
+                            decoration: BoxDecoration(
+                              color: sel
+                                  ? const Color(AppConstants.primaryColor)
+                                  : Colors.white.withValues(alpha: 0.03),
+                              borderRadius: BorderRadius.circular(12),
+                              border: Border.all(
+                                color: sel
+                                    ? Colors.white.withValues(alpha: 0.24)
+                                    : Colors.white.withValues(alpha: 0.05),
+                              ),
+                            ),
+                            child: Center(
+                              child: Text(
+                                label,
+                                maxLines: 1,
+                                overflow: TextOverflow.ellipsis,
+                                textAlign: TextAlign.center,
+                                style: TextStyle(
+                                  color: sel
+                                      ? const Color(AppConstants.primaryFgColor)
+                                      : Colors.white70,
+                                  fontSize: 12,
+                                  fontWeight:
+                                      sel ? FontWeight.w900 : FontWeight.w600,
+                                ),
+                              ),
+                            ),
+                          ),
+                        );
+                      },
+                    ),
                   ),
                 ),
               ),
-            ]),
+            ],
           ),
         ),
-        const SizedBox(height: 8),
-        Text('${(_gestureValue * 100).round()}%',
-            style: const TextStyle(color: Colors.white70, fontSize: 10, fontWeight: FontWeight.w700)),
-      ]),
-    );
-  }
-}
-
-// ─── Button widget ────────────────────────────────────────────────────────────
-
-class _Btn extends StatelessWidget {
-  final IconData icon;
-  final VoidCallback? onTap;
-  final bool enabled;
-  final String? label;
-  final bool isFullscreen;
-
-  const _Btn(this.icon, {this.onTap, this.enabled = true, this.label, required this.isFullscreen});
-
-  @override
-  Widget build(BuildContext context) {
-    final h = isFullscreen ? 48.0 : 34.0;
-    final iconSize = isFullscreen ? 26.0 : 17.0;
-    final hPad = isFullscreen ? 14.0 : 7.0;
-
-    return GestureDetector(
-      onTap: enabled ? onTap : null,
-      child: Container(
-        height: h,
-        padding: EdgeInsets.symmetric(horizontal: hPad),
-        constraints: BoxConstraints(minWidth: h),
-        decoration: BoxDecoration(
-          color: Colors.black.withValues(alpha: enabled ? 0.55 : 0.3),
-          borderRadius: BorderRadius.circular(isFullscreen ? 12 : 7),
-          border: Border.all(color: Colors.white.withValues(alpha: enabled ? 0.15 : 0.05)),
-        ),
-        child: Row(mainAxisSize: MainAxisSize.min, mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              Icon(icon, color: enabled ? Colors.white : Colors.white24, size: iconSize),
-              if (label != null) ...[
-                const SizedBox(width: 5),
-                Text(label!, style: const TextStyle(color: Colors.white,
-                    fontSize: 11.0, fontWeight: FontWeight.w700)),
-              ],
-            ]),
       ),
     );
   }
@@ -1018,10 +1166,14 @@ class _VideoProgressBarState extends State<_VideoProgressBar> {
   bool _dragging = false;
   double _dragValue = 0.0;
 
-  double get _display => _dragging ? _dragValue : widget.progress;
+  double get _displayProgress => _dragging ? _dragValue : widget.progress;
 
   void _handleDrag(double localX, double width) {
-    setState(() { _dragging = true; _dragValue = (localX / width).clamp(0.0, 1.0); });
+    final v = (localX / width).clamp(0.0, 1.0);
+    setState(() {
+      _dragging = true;
+      _dragValue = v;
+    });
   }
 
   void _handleDragEnd() {
@@ -1044,44 +1196,80 @@ class _VideoProgressBarState extends State<_VideoProgressBar> {
       onHorizontalDragEnd: (_) => _handleDragEnd(),
       onTapDown: (d) {
         final box = context.findRenderObject() as RenderBox;
-        widget.onSeek((d.localPosition.dx / box.size.width).clamp(0.0, 1.0));
+        final v = (d.localPosition.dx / box.size.width).clamp(0.0, 1.0);
+        widget.onSeek(v);
       },
-      child: Padding(
-        padding: const EdgeInsets.symmetric(vertical: 8),
-        child: LayoutBuilder(builder: (_, c) {
-          final w = c.maxWidth;
-          final filled = w * _display;
+      child: SizedBox(
+        height: 20,
+        child: LayoutBuilder(
+          builder: (context, constraints) {
+            final width = constraints.maxWidth;
+            final filled = width * _displayProgress;
 
-          double bufferW = 0;
-          if (widget.buffered.isNotEmpty && widget.duration.inMilliseconds > 0) {
-            bufferW = (widget.buffered.last.end.inMilliseconds /
-                    widget.duration.inMilliseconds).clamp(0.0, 1.0) * w;
-          }
+            // Buffer
+            double bufferWidth = 0;
+            if (widget.buffered.isNotEmpty &&
+                widget.duration.inMilliseconds > 0) {
+              bufferWidth = (widget.buffered.last.end.inMilliseconds /
+                          widget.duration.inMilliseconds)
+                      .clamp(0.0, 1.0) *
+                  width;
+            }
 
-          return Stack(alignment: Alignment.centerLeft, children: [
-            Container(width: w, height: _dragging ? 10 : 6,
-                decoration: BoxDecoration(
-                    color: Colors.white.withValues(alpha: 0.2),
-                    borderRadius: BorderRadius.circular(10))),
-            if (bufferW > 0)
-              Container(width: bufferW.clamp(0.0, w), height: _dragging ? 10 : 6,
+            return Stack(
+              alignment: Alignment.centerLeft,
+              children: [
+                // Track bg
+                Container(
+                  width: width,
+                  height: _dragging ? 10 : 8,
                   decoration: BoxDecoration(
+                    color: Colors.white.withValues(alpha: 0.2),
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                ),
+                // Buffer
+                if (bufferWidth > 0)
+                  Container(
+                    width: bufferWidth.clamp(0.0, width),
+                    height: _dragging ? 10 : 8,
+                    decoration: BoxDecoration(
                       color: Colors.white.withValues(alpha: 0.3),
-                      borderRadius: BorderRadius.circular(10))),
-            Container(width: filled.clamp(0.0, w), height: _dragging ? 10 : 6,
-                decoration: BoxDecoration(
-                    color: Colors.white,
-                    borderRadius: BorderRadius.circular(10))),
-            if (_dragging)
-              Positioned(
-                left: (filled - 16).clamp(0.0, w - 32),
-                child: Container(width: 28, height: 28,
-                    decoration: const BoxDecoration(
-                        color: Colors.white, shape: BoxShape.circle,
-                        boxShadow: [BoxShadow(color: Colors.black38, blurRadius: 8)])),
-              ),
-          ]);
-        }),
+                      borderRadius: BorderRadius.circular(10),
+                    ),
+                  ),
+                // Filled
+                Container(
+                  width: filled.clamp(0.0, width),
+                  height: _dragging ? 10 : 8,
+                  decoration: BoxDecoration(
+                    color: const Color(AppConstants.primaryColor),
+                    borderRadius: BorderRadius.circular(10),
+                  ),
+                ),
+                // Thumb
+                if (_dragging)
+                  Positioned(
+                    left: (filled - 16).clamp(0.0, width - 32),
+                    child: Container(
+                      width: 32,
+                      height: 32,
+                      decoration: const BoxDecoration(
+                        color: Color(AppConstants.primaryColor),
+                        shape: BoxShape.circle,
+                        boxShadow: [
+                          BoxShadow(
+                              color: Colors.black38,
+                              blurRadius: 10,
+                              offset: Offset(0, 4))
+                        ],
+                      ),
+                    ),
+                  ),
+              ],
+            );
+          },
+        ),
       ),
     );
   }
@@ -1097,8 +1285,14 @@ class _ThinProgressBar extends StatelessWidget {
   Widget build(BuildContext context) {
     return LayoutBuilder(builder: (_, c) {
       return Stack(children: [
-        Container(width: c.maxWidth, height: 3, color: Colors.white.withValues(alpha: 0.2)),
-        Container(width: c.maxWidth * progress, height: 3, color: Colors.white),
+        Container(
+            width: c.maxWidth,
+            height: 3,
+            color: Colors.white.withValues(alpha: 0.2)),
+        Container(
+            width: c.maxWidth * progress,
+            height: 3,
+            color: const Color(AppConstants.primaryColor)),
       ]);
     });
   }

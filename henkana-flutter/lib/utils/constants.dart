@@ -13,7 +13,26 @@ class AppConstants {
   static String proxyHls(String? url) {
     if (url == null || url.isEmpty) return '';
     if (url.contains('/api/proxy/hls')) return url;
+    if (url.contains('/api/proxy/mp4')) return url;
     return '$baseApiUrl/proxy/hls?url=${Uri.encodeComponent(url)}';
+  }
+
+  // ─── MP4 proxy ────────────────────────────────────────────────────────────
+  // MP4 from CDN also returns 403 without Referer — proxy with Range support.
+  static String proxyMp4(String? url) {
+    if (url == null || url.isEmpty) return '';
+    if (url.contains('/api/proxy/mp4')) return url;
+    if (url.contains('/api/proxy/hls')) return url;
+    return '$baseApiUrl/proxy/mp4?url=${Uri.encodeComponent(url)}';
+  }
+
+  /// Route any stream URL to the correct proxy based on type.
+  static String proxyStream(String? url, {String type = 'hls'}) {
+    if (url == null || url.isEmpty) return '';
+    if (type == 'mp4' || (url.contains('.mp4') && !url.contains('.m3u8'))) {
+      return proxyMp4(url);
+    }
+    return proxyHls(url);
   }
 
   // ─── Colors (dark theme — matches frontend globals.css .dark) ────────────

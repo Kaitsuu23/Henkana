@@ -37,15 +37,30 @@ router.get('/', async (req, res, next) => {
         const result = await extractStreamFromEmbed(watchData.activeEmbed);
         streams = (result.sources || [])
           .filter(s => !s.locked)
-          .map(s => ({
-            quality   : s.quality,
-            serverName: 'HC',
-            hlsUrl    : s.file,
-            sources   : [
-              { type: 'hls', file: s.file },
-              ...(s.mp4 ? [{ type: 'mp4', file: s.mp4 }] : []),
-            ],
-          }));
+          .flatMap(s => {
+            const items = [];
+            // HLS stream — proxied
+            if (s.file) {
+              items.push({
+                quality   : s.quality,
+                serverName: 'HC',
+                hlsUrl    : s.file,   // proxied by Flutter via /api/proxy/hls
+                type      : 'hls',
+                sources   : [{ type: 'hls', file: s.file }],
+              });
+            }
+            // MP4 stream — proxied via /api/proxy/mp4
+            if (s.mp4) {
+              items.push({
+                quality   : `${s.quality} MP4`,
+                serverName: 'HC',
+                hlsUrl    : s.mp4,    // proxied by Flutter via /api/proxy/mp4
+                type      : 'mp4',
+                sources   : [{ type: 'mp4', file: s.mp4 }],
+              });
+            }
+            return items;
+          });
       } catch (streamErr) {
         // Non-fatal: return watch data without streams rather than failing the whole request
         console.warn('[watch] Stream extraction failed:', streamErr.message);

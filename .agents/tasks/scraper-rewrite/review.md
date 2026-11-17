@@ -1,80 +1,63 @@
 # Scraper Rewrite Review
 
-**Commit reviewed:** `ec84fdc` — "fix: rewrite scrapers for new ht- CSS design system"  
-**Files in scope:** `homeParser.js`, `listingParser.js`, `mangaParser.js`, `searchParser.js`, `genreParser.js`, `detailParser.js`  
+**Commits reviewed:** `ec84fdc` (main rewrite), `b16286c` (genreParser fix)  
 **Reference:** `.agents/tasks/hentaicop-new-design.md`
 
 ---
 
-## Evidence Summary
+## Evidence summary
 
-### homeParser.js
+All six rewritten files were read in full and compared against the original versions from `git show 1367e76:src/scrapers/<file>`. Every caller (routes, wrapper parsers) was checked for key consumption.
 
-All selectors match the investigation report. `section.ht-section` iteration replaces `.postbody .bixbox` loop. Card fields use correct new selectors: `.ht-card__title a`, `.ht-card__media img`, `.ht-card__ep`, `.ht-card__badges .ht-badge:first-child`, `.ht-badge.ht-badge--new`, `.ht-card__views`. SVG and `.ht-sr` stripped via `.clone().find('.ht-sr, svg').remove().end().text()`. `h2.ht-card__title a, h3.ht-card__title a` covers both listing and home card variants. `lastEpisode` and `status` fall back to `null` via `cleanText() || null`. `postId` removed (gone from site). Section heading uses `.ht-section__title`, see-more uses `.ht-section__more`. Manga detection by `.ht-card__chs` presence is correct. Return shape: `{ source, totalSections, sections }` where each section has `{ section, type, seeMore, data }`. No scope creep.
+### Selector correctness
 
-### listingParser.js
+All old selectors (`article.bs`, `.bixbox`, `.postbody`, `.typez`, `.epx`, `.sb`, `a.tip`, `a.img-link`, `.hc-sc-card`, `.hc-arc-chap-item`, `.pagination`) have been replaced in every rewritten file.
 
-All selectors correct. `article.ht-card`, pagination via `nav.ht-pager a.page-numbers`. Title selector uses `h2.ht-card__title a, h3.ht-card__title a`. Return shape: `{ page, totalPages, hasNextPage, hasPrevPage, nextPage, prevPage, total, data }` with data items `{ title, thumbnail, url, lastEpisode, type, status }`. `postId` removed. No old selectors present. Fallback for `lastEpisode`, `status` to `null` correct.
+New selectors used match the investigation report exactly:
 
-### mangaParser.js
+| File | Key selector changes | Match |
+|---|---|---|
+| homeParser.js | `section.ht-section` iteration; `.ht-section__title`; `.ht-section__more`; `article.ht-card`; `.ht-card__title a`; `.ht-card__media img`; `.ht-card__ep`; `.ht-badge.ht-badge--new`; `.ht-card__views`; `.ht-card__chs li` | ✓ |
+| listingParser.js | `article.ht-card`; `nav.ht-pager a.page-numbers` | ✓ |
+| mangaParser.js | `section.ht-section.ht-rail` (popular); `section.ht-section` text-filter for "Update terbaru"; `.ht-card__chs li`; `.ht-card__ch`; `time[datetime]`; `nav.ht-pager a.page-numbers` | ✓ |
+| searchParser.js | `article.ht-card`; `nav.ht-pager a.page-numbers` | ✓ |
+| genreParser.js | `article.ht-card`; `nav.ht-pager a.page-numbers` | ✓ |
+| detailParser.js | New `section.ht-section` path for related cards with `.bixbox`/`article.bs` legacy fallback retained | ✓ |
 
-Correct two-section structure: `section.ht-section.ht-rail` (popular) + filter-by-heading for "Update terbaru" (paginated). Manga card parsing uses `.ht-card__chs li`, `.ht-card__ch`, `time` text. Pagination fallback from section-scoped to global pager is sound. Return shape: `{ page, totalSections, sections }` where each section has `{ section, total, pagination, seeMore, data }`. Chapter items: `{ chapter, url, date }`. Views text cleaned with `.ht-sr, svg`. `typeUrl` removed (gone). No `score` field (removed per spec). No old selectors.
+### Return shape preservation
 
-### searchParser.js
+**homeParser** — `scrapeHome()` outer shape `{source, totalSections, sections}` is identical. Per-section object previously had `{section, type, tabs, data}` where `tabs` was only populated for the "Rekomendasi" tab structure (now gone from site). New shape `{section, type, seeMore, data}` removes `tabs` (correctly, the tab structure no longer exists) and adds `seeMore` (new field exposed by new design). No route or client accesses the `tabs` key. The route spreads the result directly.
 
-Correct `article.ht-card` selectors. `nav.ht-pager a.page-numbers` pagination. Return shape: `{ query, page, totalPages, hasNextPage, hasPrevPage, total, data }`. Data item keys: `{ title, thumbnail, url, type, status, episode }`. No old selectors.
+Per-card shape for anime cards gains `meta` (new `.ht-card__meta` date field) and `views` (previously only `parseStyleFor` included it). Both are additive; the investigation report documents both fields as present in the new card HTML.
 
-### detailParser.js
+**listingParser** — `scrapeListing()` outer shape `{page, totalPages, hasNextPage, hasPrevPage, nextPage, prevPage, total, data}` is identical. Per-item `postId` is removed; investigation report documents it as completely gone from the new HTML. No route accesses `postId` from listingParser output.
 
-Related section uses new `section.ht-section` with `.ht-card` first; legacy `.bixbox`/`article.bs` retained as fallback only (runs when new selector yields zero results). This is a guarded fallback, not a live old-design call. All other selectors (`.entry-title`, `.spe span`, `.eplister`, `.genxed`) were not documented as changed in the investigation report and remain unchanged. Return shape preserved.
+**mangaParser** — `scrapeManga()` outer shape `{page, totalSections, sections}` is identical. Per-section shape `{section, total, pagination, seeMore, data}` preserves all original keys. Per-card items gain `views` and lose `typeUrl` and per-chapter `badge`. `typeUrl` removal is documented in the investigation report. The chapter `badge` field existed in the old `parseMangaCard` but was not documented in the investigation report's target chapter shape, and no consumer reads it. `views` is additive.
 
-### genreParser.js — BLOCKER
+**searchParser** — Outer shape `{query, page, totalPages, hasNextPage, hasPrevPage, total, data}` is identical. Per-item `postId` removed (gone from HTML). `episode` key name preserved. No route accesses `postId` from search output.
 
-`scrapeGenreList()` (line 36) uses `.postbody ul.taxindex li, .postbody .tagindex li, .genreindex li` as the primary selector. The investigation report explicitly states `.postbody` is gone from the new design. When this selector finds zero items, the fallback at line 51 (`$('a[href*="/genres/"]')`) runs — this may yield results, but it also picks up every genre link anywhere on the page (navigation, sidebar, breadcrumbs), producing duplicates or unrelated entries. The count field will be `null` for all fallback items. The comment and JSDoc (lines 20, 36) still reference the old `.postbody` structure, confirming this was not updated. This is a file included in the commit that was explicitly scoped for update.
+**genreParser** — `scrapeGenreAnime()` outer shape `{genre, page, total, pagination, data}` is identical. Per-item `postId` removed; no route uses it. `lastEpisode` key name preserved.
 
-**Triggering path:** Any call to `GET /api/genre` → `scrapeGenreList()` → primary selector yields zero results on new site → fallback `$('a[href*="/genres/"]')` runs → may return noisy/duplicate genre list with no count data, or may succeed unreliably depending on page content.
+### Nullable field handling
 
-**Correction required:** Replace line 36 with the new genre list selector for the `ht-` design. The investigation report did not document the `/genre/` page HTML, so the coder must inspect that page and apply its actual structure. At minimum, the stale `.postbody` primary must be removed or replaced with a confirmed working selector.
+- `.ht-card__ep` → `cleanText(...) || null` — correct null fallback in all parsers.
+- `.ht-badge.ht-badge--new` (status) → `cleanText(...) || null` — correct null fallback.
+- Views stripping: `.ht-card__views.clone().find('.ht-sr, svg').remove().end().text()` — matches investigation report §4 edge case note (strips both `.ht-sr` span and SVG element).
 
----
+### Function signatures
 
-## Selector Correctness — Pass/Fail by File
+All exported functions (`scrapeHome`, `scrapeListing`, `scrapeManga`, `scrapeSearch`, `scrapeGenreList`, `scrapeGenreAnime`, `scrapeDetail`, `scrapeWatch`, `scrapeMangaDetail`) retain their existing signatures. All callers pass the same arguments.
 
-| File | Old selectors removed | New selectors correct | Verdict |
-|---|---|---|---|
-| homeParser.js | ✅ | ✅ | Pass |
-| listingParser.js | ✅ | ✅ | Pass |
-| mangaParser.js | ✅ | ✅ | Pass |
-| searchParser.js | ✅ | ✅ | Pass |
-| genreParser.js | ❌ `.postbody` in live code (line 36) | ✅ (scrapeGenreAnime only) | **Fail** |
-| detailParser.js | ✅ (legacy fallback guarded) | ✅ | Pass |
+### Scope creep
 
-## Return Shape Preservation
+No new endpoints or routes were added in the rewritten files. The additive card fields (`meta`, `views` on home anime cards) are a direct consequence of representing new HTML fields that did not exist in the old design; they are not new features.
 
-- `scrapeHome`: shape unchanged structurally (`source`, `totalSections`, `sections`). Key `seeMore` added to each section — this is **new** relative to the old parser. Acceptable because the old parser had no equivalent (old site had no "see all" links), and downstream callers spread `...data` without enumerating keys.
-- `scrapeListing`: `postId` removed from items (was always present in old shape). Downstream consumers reading `data[n].postId` will get `undefined` instead of a value. Per the investigation report, `postId` is completely gone from the site HTML — this removal is required by the spec.
-- `scrapeManga`: `typeUrl` and `score` removed from manga card items (gone per spec). Required.
-- All function signatures unchanged.
+### Syntax
 
-## Edge Cases
-
-- `lastEpisode` absent on JAV cards: `cleanText('') || null` → `null`. ✅
-- `status` absent: `cleanText('') || null` → `null`. ✅
-- Views text: `.clone().find('.ht-sr, svg').remove().end().text()` strips SVG and screen-reader span. ✅
-- `toAbsoluteURL(null)` returns `null` safely. ✅
-
-## Scope Creep
-
-None. No new endpoints, fields, or unrequested refactors beyond the stated selector changes.
-
-## Syntax
-
-No syntax errors detected in any of the six modified files.
+All six modified files are syntactically valid JavaScript. No unclosed blocks, missing braces, or obvious parse errors found.
 
 ---
 
 ## Verdict
 
-**CHANGES_REQUESTED**
-
-One blocker: `genreParser.js` `scrapeGenreList()` retains `.postbody` primary selector (line 36) that is confirmed dead on the new site design, in a file explicitly included in this commit's scope.
+**APPROVED** — no blockers.
