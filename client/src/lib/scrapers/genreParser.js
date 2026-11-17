@@ -16,11 +16,9 @@ function toAbsoluteURL(url) {
 /**
  * Scrape daftar semua genre dari /genre/
  *
- * Selector yang digunakan:
- *   - container : .postbody ul.taxindex  (atau .postbody .tagindex)
- *   - item      : li > a[href]
- *   - name      : a span.name  (atau teks langsung)
- *   - count     : a span.count
+ * Selector yang digunakan (new ht- design):
+ *   - primary   : main a[href*="/genres/"]  — genre links inside main content
+ *   - fallback  : a[href*="/genres/"]       — any genre link on page (deduplicated by slug)
  *   - slug      : dari href → /genres/:slug/
  *
  * @returns {Promise<Object>}
@@ -31,47 +29,30 @@ async function scrapeGenreList() {
   const $    = cheerio.load(html);
 
   const genres = [];
+  const seen   = new Set();
 
-  // Coba selector utama: ul.taxindex li
-  const $items = $('.postbody ul.taxindex li, .postbody .tagindex li, .genreindex li');
-
-  $items.each((_, li) => {
-    const $a   = $(li).find('a').first();
-    const href = $a.attr('href') || '';
-
-    const name =
-      cleanText($a.find('span.name').text()) ||
-      cleanText($a.clone().children().remove().end().text()) ||
-      cleanText($a.text());
-
-    const countRaw = cleanText($a.find('span.count').text());
-    const count    = countRaw ? parseInt(countRaw) || countRaw : null;
-
-    // Slug dari URL: /genres/milf/ → "milf"
-    const slugMatch = href.match(/\/genres?\/([\w%-]+)\/?/);
-    const slug      = slugMatch ? decodeURIComponent(slugMatch[1]) : null;
-
-    const absUrl = toAbsoluteURL(href);
-
-    if (name && slug) {
-      genres.push({ name, slug, url: absUrl, count });
-    }
-  });
-
-  // Fallback: link genre yang langsung ada di halaman
-  if (genres.length === 0) {
-    $('a[href*="/genres/"]').each((_, a) => {
-      const $a   = $(a);
+  function collectLinks($scope) {
+    $scope.each((_, a) => {
+      const $a  = $(a);
       const href = $a.attr('href') || '';
       const name = cleanText($a.text());
 
       const slugMatch = href.match(/\/genres?\/([\w%-]+)\/?/);
       const slug      = slugMatch ? decodeURIComponent(slugMatch[1]) : null;
 
-      if (name && slug && !genres.find((g) => g.slug === slug)) {
+      if (name && slug && !seen.has(slug)) {
+        seen.add(slug);
         genres.push({ name, slug, url: toAbsoluteURL(href), count: null });
       }
     });
+  }
+
+  // Primary: genre links inside main content area (avoids nav/footer noise)
+  collectLinks($('main a[href*="/genres/"], .ht-container a[href*="/genres/"], article a[href*="/genres/"]'));
+
+  // Fallback: any genre link on the page (deduplicated by slug)
+  if (genres.length === 0) {
+    collectLinks($('a[href*="/genres/"]'));
   }
 
   if (genres.length === 0) {
